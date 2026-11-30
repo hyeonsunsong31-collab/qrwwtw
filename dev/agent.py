@@ -846,14 +846,20 @@ class DevAgent:
         self.resets += 1
         meta = dict(self.req.get("meta") or {})
         meta["scaffolded"] = False
+        # a different language is a different approach: a command-line project that stalled in one
+        # template starts over in the other (the checks run the program, so they do not change)
+        switch = ALT_TEMPLATES.get(meta.get("template") or "")
+        if switch and not any(c.get("previous") for c in self.req.get("checklist") or []):
+            meta["template"] = switch
         self._update(meta=meta)
         self._scaffold()
         self.sig_counts.clear()
         self.no_progress = 0
         self.temperature = 0.3
-        self.guidance = ("JARVIS started this request over from a clean project after a long stall. Write the program "
-                         "again from scratch, simply, so that every check passes.")
-        self.log("stall", "a long stall: started the work over from a clean project (the checks are kept)")
+        lang = f" -- this time from the {switch} template" if switch and meta.get("template") == switch else ""
+        self.guidance = ("JARVIS started this request over from a clean project after a long stall" + lang +
+                         ". Write the program again from scratch, simply, so that every check passes.")
+        self.log("stall", "a long stall: started the work over from a clean project (the checks are kept)" + lang)
 
     def _review(self, report: verify.Report) -> bool:
         """Everything passes: the examiner reads the evidence. True when it found a real problem
@@ -1084,6 +1090,10 @@ class DevAgent:
 
 
 # ------------------------------------------------------------------ helpers
+# start-over alternatives (same kind of program, another language; the checks stay valid)
+ALT_TEMPLATES = {"node-cli": "python-cli", "python-cli": "node-cli"}
+
+
 def _request_labels(criterion: str, request: str) -> str:
     """A label quoted in a criterion that the request never says, but whose characters are a word the
     request does say, is that word ("a +5 button labeled '5+'" -> '+5'; measured with a 3B planner)."""

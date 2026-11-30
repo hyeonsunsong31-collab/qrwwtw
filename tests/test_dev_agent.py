@@ -251,6 +251,29 @@ def test_stalls_escalate_and_finally_start_over_from_the_base():
         rig.close()
 
 
+def test_a_long_stall_starts_over_in_the_other_language():
+    """A command-line request that makes no progress for a long time is started over from the other
+    command-line template (Python <-> Node.js); its checks run the program, so they stay valid."""
+    plan = dict(CONV_PLAN, template="python-cli")
+    llm = FakeLLM(plan, CONV_CHECKS, ["DONE\n"])
+    rig = Rig(llm, "Make a command-line temperature converter: 100 --to f prints 212")
+    out = {}
+    t = threading.Thread(target=lambda: out.update(rig.agent.run()), daemon=True)
+    t.start()
+    try:
+        end = time.time() + 300
+        while time.time() < end and not rig.logged("stall", "this time from the node-cli template"):
+            time.sleep(0.5)
+        assert rig.logged("stall", "this time from the node-cli template"), [x for x in rig.logs if x[0] == "stall"]
+        assert (rig.request.get("meta") or {}).get("template") == "node-cli"
+        assert os.path.exists(os.path.join(rig.project, "package.json")) and not os.path.exists(
+            os.path.join(rig.project, "main.py")), os.listdir(rig.project)
+    finally:
+        rig.job.stop()
+        t.join(30)
+        rig.close()
+
+
 def test_the_review_objects_only_with_a_failing_proof():
     """Everything passes, then the examiner's review doubts criterion 1 and proves it with a check
     that fails (negative numbers): the work goes on. A doubt whose proof passes is a false alarm."""
