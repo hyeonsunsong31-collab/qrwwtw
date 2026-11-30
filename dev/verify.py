@@ -1006,7 +1006,9 @@ class Verifier:
         if want is not None and r.get("code") != int(want):
             return False, f"`{run} {args}` exited with {r.get('code')} (expected {want}): {r.tail(800)}"
         self._last_seen = f"`{run} {args}` printed: {(r.get('output') or '').strip()[-200:]!r}"
-        return self._expect(r.get("output") or "", chk)
+        ok, detail = self._expect(r.get("output") or "", chk)
+        # the command itself, so the coder sees exactly what was run (the arguments are half the story)
+        return ok, ("" if ok else f"`{run} {args}`".replace(" `", "`") + f": {detail}")
 
     def _check_run(self, chk: dict) -> Tuple[bool, str]:
         cmd = str(chk.get("command") or "").strip()
@@ -1150,12 +1152,12 @@ class Verifier:
         elif "expect_text" in s:
             want = str(s["expect_text"])
             where = s.get("in")
-            got = page.locator(str(where)).first.inner_text(timeout=4000) if where else page.inner_text("body")
+            got = page.locator(str(where)).first.inner_text(timeout=4000) if where else _page_text(page, want)
             if not shows(got, want):
                 return False, f"expected text {want!r}, the {'element' if where else 'page'} shows {got.strip()[:300]!r}", last
         elif "expect_not_text" in s:
             want = str(s["expect_not_text"])
-            got = page.inner_text("body")
+            got = _page_text(page, want)
             if shows(got, want):
                 return False, f"did not expect {want!r} on the page", last
         elif "expect_visible" in s:
@@ -1207,6 +1209,27 @@ def _at(msg) -> str:
     except Exception:
         pass
     return ""
+
+
+_CONTENT_JS = """() => {
+  const els = [...document.querySelectorAll('button, [role=button], input, select, textarea, option')];
+  const was = els.map((e) => e.style.display);
+  els.forEach((e) => { e.style.display = 'none'; });
+  const text = document.body ? document.body.innerText : '';
+  els.forEach((e, i) => { e.style.display = was[i]; });
+  return text; }"""
+
+
+def _page_text(page, want: str) -> str:
+    """What the page shows, for an expectation. A NUMBER is looked for in the page's content, not in
+    its controls (measured: "expect 5 after clicking +5" was satisfied by the button's own label "+5"
+    while the counter showed "05"); words ("Reset") are looked for everywhere."""
+    if _NUM_WANT.fullmatch(str(want).strip()):
+        try:
+            return page.evaluate(_CONTENT_JS)
+        except Exception:
+            pass
+    return page.inner_text("body")
 
 
 def _unparsable_scripts(page) -> List[str]:

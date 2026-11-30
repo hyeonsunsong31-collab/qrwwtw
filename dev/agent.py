@@ -16,6 +16,7 @@ dev/agent.py -- the coding loop: it keeps working until the product passes JARVI
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -26,7 +27,7 @@ import traceback
 from typing import Callable, Dict, List, Optional, Tuple
 
 from . import protocol, verify
-from .examiner import Examiner
+from .examiner import Examiner, _symbols, label_selector, _q
 from .files import inspect as inspect_file, extract as extract_archive, pyinstaller_extract, asar_extract, refused
 from .workspaces import SKIP_DIRS
 
@@ -368,6 +369,7 @@ class DevAgent:
             if isinstance(out.get("criteria"), list) and out["criteria"]:
                 break
         criteria = [str(c).strip() for c in (out.get("criteria") or []) if str(c).strip()][:10]
+        criteria = [_request_labels(c, req.get("text", "")) for c in criteria]
         asked = " ".join([req.get("text", "")] + [c["text"] for c in previous])
         vague = [c for c in criteria if _vague(c, asked)]
         if vague and len(vague) < len(criteria):
@@ -383,6 +385,8 @@ class DevAgent:
             checklist.append({"id": len(checklist) + 1, "text": c, "checks": [], "status": "pending"})
         template = out.get("template") if (out.get("template") in tpl and not previous) else "none"
         title = (out.get("title") or ws.get("title") or req.get("text", "")[:40]).strip()[:60]
+        if previous and ws.get("title"):
+            title = ws["title"]              # a change to the product keeps its name (and its output folder)
         self._update(checklist=checklist, meta=dict(self.req.get("meta") or {}, plan=out.get("plan") or [],
                                                      template=template, kind=kind, title=title))
         self._write_checks(kind)
@@ -396,9 +400,10 @@ class DevAgent:
         self._progress("planning", "writing the acceptance checks from your request")
         crit = self.req.get("checklist") or []
         made = self.examiner.write_checks(self._request_text(), crit, kind, evidence=evidence, only=only)
+        request = self._request_text()
         for c in crit:
             if c["id"] in made:
-                new = made[c["id"]]
+                new = [_check_labels(k, request) for k in made[c["id"]]]
                 for k in new:                       # "starting at 5" when the start is worked out as 0
                     for was, now in k.pop("settled_start", []) or []:
                         pat = rf"(?<![\w.]){re.escape(was)}(?!\w|\.\d)"          # "at 5." yes, "5.5" no
@@ -410,7 +415,34 @@ class DevAgent:
                     if not new:
                         continue
                 c["checks"] = new + [k for k in (c.get("checks") or []) if k.get("by") != "jarvis"]
+        if kind in ("web", "game-web"):
+            self._cover_clicks(crit, only)
         self._update(checklist=crit)
+
+    def _cover_clicks(self, crit: List[dict], only: Optional[List[int]] = None):
+        """A criterion says what clicking a named button does, but no check clicks it (measured: "a +5
+        button that, when clicked, adds 5" was checked only for being visible, so "0" + 5 = "05" passed).
+        Add one that clicks it, expecting the number worked out one action at a time -- only when that
+        number differs from the start (a check that cannot fail proves nothing)."""
+        request = self._request_text()
+        memo: dict = {}
+        for c in crit:
+            if c.get("previous") or (only and c["id"] not in only):
+                continue
+            if not re.search(r"\b(click\w*|press\w*|tap\w*|push\w*)\b", c.get("text", ""), re.I):
+                continue
+            clicked = [str(st.get("click") or st.get("dblclick") or "") for k in (c.get("checks") or [])
+                       for st in (k.get("steps") or []) if isinstance(st, dict)]
+            for lab in _symbols(c["text"]):
+                if lab.lower() not in request.lower() or any(f'"{_q(lab)}"' in sel or f"'{lab}'" in sel for sel in clicked):
+                    continue                        # not the request's label, or a check already clicks it
+                start = self.examiner._value_after(request, None, None, memo)
+                after = self.examiner._value_after(request, start, f"clicks the '{lab}' button", memo) if start else None
+                if start is None or after is None or float(after) == float(start):
+                    continue
+                c["checks"] = (c.get("checks") or []) + [{"type": "web", "by": "jarvis", "confirmed": True, "steps": [
+                    {"click": label_selector(lab)}, {"expect_text": after}]}]
+                self.log("examiner", f"criterion {c['id']}: added a check that clicks '{lab}' (expects {after})")
 
     # ------------------------------------------------------------ scaffold
     def _scaffold(self):
@@ -425,6 +457,7 @@ class DevAgent:
         if has_code:
             return
         title = meta.get("title") or "JARVIS app"
+        placeholders = {}
         for base, _dirs, files in os.walk(src):
             for f in files:
                 s = os.path.join(base, f)
@@ -436,7 +469,9 @@ class DevAgent:
                 text = text.replace("{{TITLE}}", title).replace("{{SLUG}}", re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-") or "app")
                 with open(d, "w", encoding="utf-8", newline="") as fh:
                     fh.write(text)
-        self._update(meta=dict(meta, scaffolded=True))
+                if re.search(r"(^|[\\/])(tests?|__tests__)[\\/]|test_|\.test\.", rel):
+                    placeholders[rel.replace("\\", "/")] = hashlib.sha1(text.encode("utf-8")).hexdigest()
+        self._update(meta=dict(meta, scaffolded=True, template_tests=placeholders))
         self.log("scaffold", f"started from the {name} template")
         self._progress("scaffold", f"started from the {name} template")
 
@@ -713,6 +748,12 @@ class DevAgent:
             self.guidance = ("Start the failing feature over with the simplest design that can possibly work, and "
                              "check your CHECKS: selectors and expected texts must match what the program really shows.")
             self.temperature = 0.3 if self.temperature > 0.5 else 0.7
+        stale = self._stale_template_tests()
+        if stale and any(c["id"] == "tests" for c in report.failures()):
+            note = (f"{', '.join(stale)} {'is' if len(stale) == 1 else 'are'} still the template's example test (it tests "
+                    f"the template's placeholder behaviour, not your program): rewrite it to test what the request asks, "
+                    f"or delete it.")
+            self.guidance = f"{self.guidance} {note}".strip()
         if self.no_progress and self.no_progress % 8 == 0:
             self._switch_mode(f"no progress in {self.no_progress} checks")
             if self._model_size() < 7:
@@ -721,6 +762,19 @@ class DevAgent:
         if self.no_progress and self.no_progress % 24 == 0 and self.resets < 3:
             self._reset_to_base()
         self._audit(report)
+
+    def _stale_template_tests(self) -> List[str]:
+        """The template's example tests that are still exactly as the template wrote them."""
+        out = []
+        for rel, digest in ((self.req.get("meta") or {}).get("template_tests") or {}).items():
+            full = os.path.join(self.sb.project, rel)
+            try:
+                with open(full, encoding="utf-8") as fh:
+                    if hashlib.sha1(fh.read().encode("utf-8")).hexdigest() == digest:
+                        out.append(rel)
+            except OSError:
+                continue
+        return out
 
     def _audit(self, report: verify.Report):
         """A JARVIS check that fails the same way 3 times is judged by the examiner: if the CHECK is
@@ -768,7 +822,7 @@ class DevAgent:
                                       self.check_history.get(cid, []) + [check])
             self.check_history.setdefault(cid, []).append(check)
             if res.get("check"):
-                c["checks"][idx] = res["check"]
+                c["checks"][idx] = _check_labels(res["check"], self._request_text())
                 self.fail_streak[cid] = ("", 0)
                 changed = True
                 self.log("examiner", f"criterion {cid}: its check was wrong ({res.get('reason', '')[:160]}); replaced")
@@ -911,7 +965,7 @@ class DevAgent:
         meta = self.req.get("meta") or {}
         if meta.get("scaffolded") and self.step == 1 and self.last_report is None:
             return ("The project starts from a template: rewrite its files so they do exactly what the request asks -- "
-                    "replace the template's placeholder content (its title, its example button and text). Write the page "
+                    "replace the template's placeholder content (its title, its example button and text, its example test). Write the page "
                     "(HTML) and its script together, whole files, plus the CHECKS for every criterion, then DONE."
                     if self.mode == "text" else
                     "The project starts from a template: rewrite its files (write_file, whole files) so they do exactly "
@@ -1030,6 +1084,41 @@ class DevAgent:
 
 
 # ------------------------------------------------------------------ helpers
+def _request_labels(criterion: str, request: str) -> str:
+    """A label quoted in a criterion that the request never says, but whose characters are a word the
+    request does say, is that word ("a +5 button labeled '5+'" -> '+5'; measured with a 3B planner)."""
+    words = {w.strip(".,;:!?()") for w in (request or "").split()}
+    def fix(m):
+        lab = m.group(2)
+        if lab.lower() in (request or "").lower():
+            return m.group(0)
+        same = [w for w in words if w and w != lab and sorted(w) == sorted(lab)]
+        return m.group(1) + same[0] + m.group(3) if len(same) == 1 else m.group(0)
+    return re.sub(r"""(['"“‘])([^'"“”‘’]{1,30})(['"”’])""", fix, criterion or "")
+
+
+def _check_labels(check: dict, request: str) -> dict:
+    """The same for a check's selectors: button:text-is("5+") -> button:text-is("+5") when the request
+    says "+5" and never "5+"."""
+    words = {w.strip(".,;:!?()") for w in (request or "").split()}
+
+    def fix(m):
+        lab = m.group(3)
+        if lab.lower() in (request or "").lower():
+            return m.group(0)
+        same = [w for w in words if w and w != lab and sorted(w) == sorted(lab)]
+        return f"{m.group(1)}{m.group(2)}{same[0]}{m.group(2)})" if len(same) == 1 else m.group(0)
+    pat = re.compile(r"""(:(?:text-is|has-text)\()(["'])(.{1,30}?)\2\)""")
+    steps = []
+    for st in check.get("steps") or []:
+        st = dict(st)
+        for key in ("click", "dblclick", "expect_visible"):
+            if isinstance(st.get(key), str):
+                st[key] = pat.sub(fix, st[key])
+        steps.append(st)
+    return dict(check, steps=steps) if check.get("steps") is not None else check
+
+
 def _missing_label(detail: str) -> str:
     """The label a failing check looked for and did not find ("" when the failure is something else)."""
     if not re.search(r"no element matching|is not visible", detail or ""):
@@ -1083,6 +1172,10 @@ _ASPECTS = [
     re.compile(r"\b(negative|floating[- ]point|floats?|decimals?|large numbers?|empty input|special characters|unicode)\b", re.I),
     re.compile(r"\b(external dependenc\w+|no dependenc\w+|third[- ]party|librar(y|ies))\b", re.I),
     re.compile(r"\baccepts?\b.*\bas input\b", re.I),
+    re.compile(r"\b(case[- ]?(in)?sensitiv\w*|upper[- ]?case|lower[- ]?case)\b", re.I),
+    # how it is built is the developer's choice unless the request names it ("written in Node.js")
+    re.compile(r"\b(written in|implemented in|built (with|in|using)|developed (with|in|using)|uses? the [\w.]+ (cli|library|"
+               r"framework|runtime))\b", re.I),
 ]
 
 
@@ -1094,6 +1187,11 @@ def _vague(criterion: str, asked: str) -> bool:
     low = (asked or "").lower()
     for asp in _ASPECTS:
         if asp.search(crit) and not asp.search(low):
+            lang = re.search(r"\b(?:written|implemented|built|developed)\s+(?:in|with|using)\s+([\w.+#-]+)|"
+                             r"\buses? the ([\w.+#-]+)", crit, re.I)
+            name = (lang.group(1) or lang.group(2) or "").lower().rstrip(".") if lang else ""
+            if name and re.search(rf"\b{re.escape(name)}\b", low):
+                continue                     # the request names that language / tool itself
             return True
     words = [m.group(0).lower() for m in _VAGUE.finditer(crit)]
     if not words or _CONCRETE.search(crit):

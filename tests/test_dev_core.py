@@ -283,6 +283,16 @@ def test_the_verifier_checks_real_little_programs():
         assert "the page's buttons show: '+', 'Reset'" in crit2["detail"], "it says which labels the page has"
         runs = next(c for c in rep.checks if c["id"] == "runs")
         assert "(at app.js:3)" in runs["detail"], runs
+        # a number is looked for in the page's content, not in its buttons: "+5" is not the count 5
+        open(os.path.join(proj, "index.html"), "w").write(COUNTER.replace('<button id="m">-</button>', '<button id="m">+5</button>'))
+        open(os.path.join(proj, "app.js"), "w").write(COUNTER_JS.replace("n--; out.textContent = n;", "out.textContent += 5;"))
+        crit5 = [{"id": 1, "text": "+5 adds five", "checks": [{"type": "web", "by": "jarvis", "steps": [
+            {"click": 'button:text-is("+5")'}, {"expect_text": "5"}]}]},
+                 {"id": 2, "text": "a Reset button", "checks": [{"type": "web", "by": "jarvis", "steps": [{"expect_text": "Reset"}]}]}]
+        rep = Verifier(sb, os.path.join(ws, "state")).run(crit5)
+        c1, c2 = (next(c for c in rep.checks if c.get("criterion") == i) for i in (1, 2))
+        assert not c1["ok"] and "05" in c1["detail"], c1
+        assert c2["ok"], "words are still found on buttons"
         # a script that does not parse: the file and line are named (with Node.js on the PC)
         open(os.path.join(proj, "index.html"), "w").write(COUNTER)
         open(os.path.join(proj, "app.js"), "w").write(COUNTER_JS + "\nfunction broken() {\n  let x = 1;\n")

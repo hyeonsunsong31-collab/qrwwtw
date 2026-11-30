@@ -206,6 +206,7 @@ def test_a_failure_is_shown_to_the_model_and_fixed():
         assert res["status"] == "done" and rig.request["iterations"] == 2, (res, rig.logs[-8:])
         second = llm.states[1]
         assert "LAST CHECK BY JARVIS" in second and "expected ['212']" in second and "87.5" in second, second[-3000:]
+        assert "`python conv.py 100 --to f`: expected ['212']" in second, "the failure names the command that was run"
         assert "Fix what failed above" in second
     finally:
         rig.close()
@@ -463,6 +464,32 @@ def test_an_element_the_request_names_is_never_audited_away():
         rig.close()
 
 
+def test_a_named_button_that_does_something_gets_clicked_by_a_check():
+    """Measured: "a +5 button labeled '5+' that, when clicked, adds 5" -- the label was the planner's slip
+    and the only check was "it is visible", so "0" + 5 = "05" passed. The label is taken from the request
+    and a check that clicks it is added; "05" then fails until the program adds numbers."""
+    plan = {"title": "Counter", "kind": "web", "template": "none", "plan": [],
+            "criteria": ["There should be a +5 button labeled '5+' that, when clicked, increments the number by 5."]}
+    checks = [{"criterion": 1, "steps": [{"action": "expect_visible", "target": 'button:has-text("5+")'}]}]
+    five = '<button id="minus" type="button">-</button><button id="five" type="button">+5</button>'
+    glued = (COUNTER_REPLY.replace('<button id="minus" type="button">-</button>', five)
+             .replace("v.textContent = n; });\n```", "v.textContent = n; });\n"
+                      "document.getElementById('five').addEventListener('click', () => { v.textContent += 5; });\n```"))
+    added = glued.replace("v.textContent += 5;", "n += 5; v.textContent = n;")
+    llm = FakeLLM(plan, checks, [glued, added], review=ALL_MET, predict=_counter_mind())
+    rig = Rig(llm, "Add a +5 button that adds five to the number")
+    try:
+        res = rig.run()
+        assert res["status"] == "done", (res, rig.logs[-8:])
+        c = rig.request["checklist"][0]
+        assert "labeled '+5'" in c["text"], c["text"]
+        assert rig.logged("examiner", "added a check that clicks '\\+5' \\(expects 5\\)"), rig.logs
+        assert rig.request["iterations"] == 2 and any("'05'" in st or "05" in st for st in llm.states[1:]), \
+            "the glued-on 5 failed first"
+    finally:
+        rig.close()
+
+
 def test_an_audit_replaces_a_check_that_tests_the_wrong_thing():
     wrong = [{"criterion": 1, "steps": [{"action": "expect_visible", "target": "#counter-display"}]},     # invented id
              {"criterion": 2, "steps": [{"action": "click", "target": 'button:has-text("+")'},
@@ -539,11 +566,11 @@ def _counter_mind(wrong_minus_from_zero=False, quiet=False):
         if not m:
             return "0" if "just been opened" in user else ""
         n, label = int(m.group(1)), m.group(2)
-        after = {"+": n + 1, "-": n - 1, "Reset": 0}.get(label)
+        after = {"+": n + 1, "-": n - 1, "Reset": 0, "+5": n + 5}.get(label)
         if after is None:
             return "hm"
         if "calculation" in user:
-            return {"+": f"{n} + 1", "-": f"{n} - 1", "Reset": "0"}[label]
+            return {"+": f"{n} + 1", "-": f"{n} - 1", "Reset": "0", "+5": f"{n} + 5"}[label]
         if wrong_minus_from_zero and label == "-" and n == 0 and "number only" in system:
             return "1"                                    # one of the three answers slips
         return f"Working it out: {after}\n{after}" if "last line" in user else str(after)
@@ -590,6 +617,9 @@ def test_cli_checks_get_their_arguments_and_unrequested_criteria_are_left_out():
     assert all(_vague(c, req) for c in unasked), [c for c in unasked if not _vague(c, req)]
     assert not _vague("Given a number and --to f, it converts Celsius to Fahrenheit and prints the result.", req)
     assert not _vague("It shows an error when the email is invalid", "a contact form that shows an error for an invalid email")
+    assert _vague("The tool should be case-insensitive for the conversion type.", req)
+    assert _vague("The tool should be written in Node.js.", req)
+    assert not _vague("It is written in Python", "make a python script that renames files"), "the request names it"
     # end to end: the plan keeps only what was asked; the checks run with the request's arguments
     plan = dict(CONV_PLAN, criteria=["`100 --to f` prints 212", "The program is documented with comments."])
     llm = FakeLLM(plan, [{"criterion": 1, "args": "", "expect": ["212"]}], [CONV_GOOD], review=ALL_MET)
@@ -627,6 +657,47 @@ def test_a_wrong_command_line_check_is_audited_and_an_example_backed_one_is_not(
         crit = rig.request["checklist"]
         assert crit[0]["checks"][0].get("confirmed"), "the request's own example"
         assert crit[1]["checks"][0]["expect"] == ["-40"] and crit[1]["checks"][0]["by"] == "jarvis", crit[1]
+    finally:
+        rig.close()
+
+
+def test_the_templates_example_test_is_pointed_out_when_left_untouched():
+    """A 3B coder rewrote the program but left the template's example test ("prints its input"), so the
+    tests could never pass. JARVIS names that file once the tests fail."""
+    plan = dict(CONV_PLAN, template="python-cli")
+    conv_main = _file("main.py", """
+import sys
+
+
+def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    if not argv:
+        print("usage: main.py <celsius> --to f")
+        return 0
+    print(float(argv[0]) * 9 / 5 + 32)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+""")
+    real_test = _file("tests/test_main.py", """
+import os, sys
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import main
+
+
+def test_boiling(capsys):
+    assert main.main(["100", "--to", "f"]) == 0
+    assert "212" in capsys.readouterr().out
+""")
+    llm = FakeLLM(plan, CONV_CHECKS, [conv_main + "DONE\n", conv_main + "DONE\n", real_test + "DONE\n"], review=ALL_MET)
+    rig = Rig(llm, "Make a command-line temperature converter: 100 --to f prints 212")
+    try:
+        res = rig.run(limit=300)
+        assert res["status"] == "done", (res, rig.logs[-8:])
+        assert any("tests/test_main.py is still the template's example test" in st for st in llm.states), \
+            [st[-600:] for st in llm.states[1:2]]
     finally:
         rig.close()
 
