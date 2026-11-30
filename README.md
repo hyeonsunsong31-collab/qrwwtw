@@ -195,7 +195,7 @@ python tests/test_startup.py           # 두뇌 시작: 포트 충돌 시 자동
 python tests/test_actions.py           # 명령이 실제로 실행됨: 일상 표현, 도구 호출, 말로 묻는 허락, 3D 닫기, 타이머
 python tests/test_dev_core.py          # 개발자: 워크스페이스·요청 쌓기·기록/되돌리기·스케줄러·터미널 범위·검증기(실제 브라우저)
 python tests/test_dev_files.py         # 개발자: 형식 판별·PE·PyInstaller·GBA·IPS/BPS·타일·압축·변환·도구 설치 후 재시도
-python tests/test_dev_agent.py         # 개발자: 대본 모델로 코딩 루프 전체(검사관·투표·감사·검토·정체 대응·쌓인 요청·파서)
+python tests/test_dev_agent.py         # 개발자: 대본 모델로 코딩 루프 전체(검사관·투표·감사·검토·정체 대응·쌓인 요청·파서·작은 모델 보조)
 python tests/test_dev_service.py       # 개발자: 실제 서버 안에서 HUD 메시지·요청→제품·링크·되돌리기·변환·말
 python scripts/mock_run.py             # Ollama·오디오 없이 명령 버스 전체 경로
 python boot/launcher.py --status       # 지금 무엇이 떠 있는지

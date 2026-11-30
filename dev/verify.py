@@ -433,18 +433,54 @@ class Verifier:
                         re.findall(r"""querySelector(?:All)?\(\s*["'`]#([A-Za-z][\w-]*)["'`]\s*\)""", text):
                     used.setdefault(ident, rel)
         lost = sorted(i for i in used if i not in defined)
+        page_files = source_files(root, {".html", ".htm"}, limit=20)
         if lost:
             by_file: Dict[str, List[str]] = {}
             for i in lost:
                 by_file.setdefault(used[i], []).append("#" + i)
             # name the page to change and the element to add: small models act on the concrete line
-            pages = [os.path.relpath(f, project).replace("\\", "/") for f in source_files(root, {".html", ".htm"}, limit=20)]
+            pages = [os.path.relpath(f, project).replace("\\", "/") for f in page_files]
             page = next((pg for pg in pages if pg.endswith("index.html")), pages[0] if pages else "the HTML page")
             add = " ".join(f'<{"button" if re.search(r"(btn|button|add|plus|minus|sub|reset|inc|dec|clear|start|stop|go|send|save|del)", i, re.I) else "div"} id="{i}">' for i in lost[:4])
-            rep.add("element-ids", "every element the scripts use exists", False,
-                    "; ".join(f"{f} uses {', '.join(ids)}" for f, ids in by_file.items()) +
-                    f" -- but {page} has no element with {'that id' if len(lost) == 1 else 'those ids'}. Add "
-                    f"{'it' if len(lost) == 1 else 'them'} to {page} (e.g. {add}) -- or change the script.")
+            # controls the page has that no script uses (measured: app.js kept the template's #action while the
+            # page had #add, #subtract and #reset -- and the coder added a <div id="action"> after the script)
+            idle = []
+            for f in page_files:
+                for m in re.finditer(r"""<(?:button|input|select|textarea)\b[^>]*?\bid\s*=\s*["']([A-Za-z][\w:-]*)["'][^>]*>([^<]{0,30})""",
+                                     _read(f), re.IGNORECASE):
+                    if m.group(1) not in used:
+                        idle.append(f"#{m.group(1)}" + (f" '{m.group(2).strip()}'" if m.group(2).strip() else ""))
+            idle = list(dict.fromkeys(idle))
+            text = ("; ".join(f"{f} uses {', '.join(ids)}" for f, ids in by_file.items()) +
+                    f" -- but {page} has no element with {'that id' if len(lost) == 1 else 'those ids'}.")
+            if idle:
+                text += (f" {page} has {', '.join(idle[:6])}, which no script uses: if {'that is' if len(idle) == 1 else 'those are'} "
+                         f"what the script means, change the script to use {'it' if len(idle) == 1 else 'them'}; otherwise add "
+                         f"the missing element to {page} before its <script> tag (e.g. {add}).")
+            else:
+                text += (f" Add {'it' if len(lost) == 1 else 'them'} to {page} before its <script> tag (e.g. {add}) -- or "
+                         f"change the script.")
+            rep.add("element-ids", "every element the scripts use exists", False, text)
+        # an element the script looks up that comes only AFTER the plain <script src> that uses it: the script
+        # runs first and finds nothing (null) -- unless it waits for the page to load
+        late = []
+        for f in page_files:
+            html = _read(f)
+            for sm in re.finditer(r"""<script\b(?![^>]*\b(?:defer|async)\b)(?![^>]*\btype\s*=\s*["']module["'])[^>]*\bsrc\s*=\s*["']([^"'?#]+)["'][^>]*>""",
+                                  html, re.IGNORECASE):
+                src = os.path.normpath(os.path.join(os.path.dirname(f), sm.group(1).lstrip("/")))
+                if not os.path.isfile(src) or re.search(r"DOMContentLoaded|\bonload\b|addEventListener\(\s*['\"]load['\"]|"
+                                                         r"\$\(\s*(document|function)|readyState", _read(src)):
+                    continue
+                rel = os.path.relpath(src, project).replace("\\", "/")
+                for ident in sorted(i for i, by in used.items() if by == rel):
+                    pat = rf"""\bid\s*=\s*["']{re.escape(ident)}["']"""
+                    if re.search(pat, html[sm.end():]) and not re.search(pat, html[:sm.start()]):
+                        late.append(f"{os.path.relpath(f, project)} has #{ident} only after <script src=\"{sm.group(1)}\">")
+        if late:
+            rep.add("element-order", "the elements a script uses come before it", False,
+                    "; ".join(late[:4]) + " -- the script runs before that element exists, so getElementById finds "
+                    "nothing (null). Move the element above the <script> tag.")
 
     # ------------------------------------------------------------ build + tests
     def _build_commands(self, cfg: dict) -> List[str]:
@@ -539,6 +575,14 @@ class Verifier:
         if not r.ok:
             self.log("verify", "installing pytest into the project's environment")
             procs.run(f'"{vp}" -m pip install -q pytest', self.sb.project, env=self.sb.env(), timeout=600)
+
+    def forget_tests(self) -> None:
+        """JARVIS itself started the project over (measured: after a start-over in the other language the
+        old test/index.test.js was reported "deleted -- restore it", a check no Python program can pass)."""
+        try:
+            os.remove(os.path.join(self.state_dir, "tests.json"))
+        except OSError:
+            pass
 
     def _test_integrity(self) -> str:
         """Tests that existed at the last check must not disappear or lose their assertions."""
@@ -1000,15 +1044,16 @@ class Verifier:
         stdin = chk.get("stdin")
         r = self.sb.run(f"{run} {args}".strip(), timeout=float(chk.get("timeout") or 60),
                         stdin=str(stdin) if stdin is not None else "", quiet=True)
+        hint = _args_hint(run, args)
         if r.get("killed"):
-            return False, f"`{run} {args}` was stopped ({r['killed']}); output: {r.tail(500)!r}"
+            return False, f"`{run} {args}` was stopped ({r['killed']}){hint}; output: {r.tail(500)!r}"
         want = chk.get("expect_exit", 0)
         if want is not None and r.get("code") != int(want):
-            return False, f"`{run} {args}` exited with {r.get('code')} (expected {want}): {r.tail(800)}"
+            return False, f"`{run} {args}` exited with {r.get('code')} (expected {want}){hint}; output: {r.tail(800)}"
         self._last_seen = f"`{run} {args}` printed: {(r.get('output') or '').strip()[-200:]!r}"
         ok, detail = self._expect(r.get("output") or "", chk)
         # the command itself, so the coder sees exactly what was run (the arguments are half the story)
-        return ok, ("" if ok else f"`{run} {args}`".replace(" `", "`") + f": {detail}")
+        return ok, ("" if ok else f"`{run} {args}`".replace(" `", "`") + f": {detail}{hint}")
 
     def _check_run(self, chk: dict) -> Tuple[bool, str]:
         cmd = str(chk.get("command") or "").strip()
@@ -1219,6 +1264,30 @@ _CONTENT_JS = """() => {
   const text = document.body ? document.body.innerText : '';
   els.forEach((e, i) => { e.style.display = was[i]; });
   return text; }"""
+
+
+# where a program finds its own arguments (the script's name is NOT among them), by the interpreter that runs it
+_ARGV = {"node": "process.argv.slice(2)", "bun": "process.argv.slice(2)", "deno": "Deno.args", "python": "sys.argv[1:]",
+         "python3": "sys.argv[1:]", "py": "sys.argv[1:]", "pythonw": "sys.argv[1:]", "ruby": "ARGV",
+         "php": "array_slice($argv, 1)", "perl": "@ARGV", "lua": "arg", "go": "os.Args[1:]", "dotnet": "args",
+         "java": "args", "cargo": "std::env::args().skip(1)"}
+
+
+def _args_hint(run: str, args: str) -> str:
+    """The arguments a failed command-line check gave the program, numbered. Measured with a 3B coder: it
+    read the number from args[1] -- thinking args[0] was the script's name -- and never saw why "100 --to f"
+    gave "Invalid option: f", step after step."""
+    try:
+        parts = shlex.split(args or "", posix=not IS_WINDOWS)
+    except ValueError:
+        return ""
+    if not parts:
+        return ""
+    exe = os.path.basename((run or "").split()[0] if (run or "").split() else "").lower()
+    where = _ARGV.get(re.sub(r"(\.exe)?$", "", exe), "") or _ARGV.get(re.sub(r"[\d.]*(\.exe)?$", "", exe), "")
+    listed = ", ".join(f"[{i}] {p!r}" for i, p in enumerate(parts[:8])) + (" ..." if len(parts) > 8 else "")
+    return (f" -- the program received {len(parts)} argument{'s' if len(parts) != 1 else ''}"
+            f"{' (' + where + ')' if where else ''}: {listed}")
 
 
 def _glued_hint(shown: str, want: str) -> str:

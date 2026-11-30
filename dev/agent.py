@@ -149,6 +149,7 @@ class DevAgent:
         self.best_step = 0
         self.glued_seen = 0
         self.lost_ids: list = [[], 0]
+        self.test_only = 0                # steps in a row whose changes were only to tests
 
     # ------------------------------------------------------------ helpers
     @staticmethod
@@ -389,6 +390,13 @@ class DevAgent:
         for c in criteria:
             checklist.append({"id": len(checklist) + 1, "text": c, "checks": [], "status": "pending"})
         template = out.get("template") if (out.get("template") in tpl and not previous) else "none"
+        # measured with a 3B coder on a command-line converter: five Node.js attempts never worked within 20 steps
+        # (argument indexes, argument order), while its first Python attempt printed the right answers -- argparse
+        # takes the arguments in any order. Unless the request names a language, a small model starts in Python
+        # (a long stall still switches to Node.js).
+        if template == "node-cli" and self._model_size() < 7 and not re.search(
+                r"\b(node(\.?js)?|javascript|js|typescript|ts|npm|deno|bun)\b", req.get("text", ""), re.I):
+            template = "python-cli"
         title = (out.get("title") or ws.get("title") or req.get("text", "")[:40]).strip()[:60]
         if previous and ws.get("title"):
             title = ws["title"]              # a change to the product keeps its name (and its output folder)
@@ -422,6 +430,12 @@ class DevAgent:
                 c["checks"] = new + [k for k in (c.get("checks") or []) if k.get("by") != "jarvis"]
         if kind in ("web", "game-web"):
             self._cover_clicks(crit, only)
+        for c in crit:
+            if kind == "cli" and not c.get("previous") and (not only or c["id"] in only):
+                fixed = _cli_wording(c["text"], c.get("checks") or [])
+                if fixed != c["text"]:
+                    c["text"] = fixed
+                    self.log("examiner", f"criterion {c['id']} now reads: {fixed[:120]}")
         self._update(checklist=crit)
 
     def _cover_clicks(self, crit: List[dict], only: Optional[List[int]] = None):
@@ -462,7 +476,7 @@ class DevAgent:
         if has_code:
             return
         title = meta.get("title") or "JARVIS app"
-        placeholders = {}
+        placeholders, program = {}, {}
         for base, _dirs, files in os.walk(src):
             for f in files:
                 s = os.path.join(base, f)
@@ -474,9 +488,12 @@ class DevAgent:
                 text = text.replace("{{TITLE}}", title).replace("{{SLUG}}", re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-") or "app")
                 with open(d, "w", encoding="utf-8", newline="") as fh:
                     fh.write(text)
-                if re.search(r"(^|[\\/])(tests?|__tests__)[\\/]|test_|\.test\.", rel):
-                    placeholders[rel.replace("\\", "/")] = hashlib.sha1(text.encode("utf-8")).hexdigest()
-        self._update(meta=dict(meta, scaffolded=True, template_tests=placeholders))
+                digest = hashlib.sha1(text.encode("utf-8")).hexdigest()
+                if _TEST_PATH.search(rel):
+                    placeholders[rel.replace("\\", "/")] = digest
+                elif os.path.splitext(rel)[1].lower() in verify.SOURCE_EXT - {".css"}:
+                    program[rel.replace("\\", "/")] = digest
+        self._update(meta=dict(meta, scaffolded=True, template_tests=placeholders, template_code=program))
         self.log("scaffold", f"started from the {name} template")
         self._progress("scaffold", f"started from the {name} template")
 
@@ -526,6 +543,12 @@ class DevAgent:
             self.log("reply", text[:4000])
             actions = protocol.parse_text(text)
             results = self._execute(actions) if actions else []
+        actions = [a for a in actions if a["type"] != "invalid"]        # (reported in the results)
+        changed = [a.get("path") or "" for a in actions if a["type"] in ("write", "edit", "delete")]
+        if changed and all(_TEST_PATH.search(p) for p in changed):
+            self.test_only += 1
+        elif changed:
+            self.test_only = 0
         if not actions:
             self.empty_replies += 1
             self.guidance = ("Your last reply contained no usable directives. Reply ONLY with directives (FILE, EDIT, "
@@ -587,9 +610,22 @@ class DevAgent:
     # ------------------------------------------------------------ actions
     def _execute(self, actions: List[dict]) -> List[str]:
         out: List[str] = []
+        lock = self._tests_locked(actions)
         for a in actions:
             self.job.checkpoint()
             t = a["type"]
+            if lock and t in ("write", "edit", "delete") and _TEST_PATH.search(a.get("path") or ""):
+                if self._untouched_program():
+                    out.append(f"{t} {a.get('path')} NOT done: {lock[0]} is still the template's placeholder program, and "
+                               f"the checks that fail run the program, not the tests. Write {lock[0]} first (the whole "
+                               f"program); the tests can be changed after that.")
+                else:
+                    cmd = self._failing_command(self.last_report)
+                    out.append(f"{t} {a.get('path')} NOT done: your last {self.test_only} replies changed only tests, but "
+                               f"the checks that fail run the real program{' (`' + cmd + '`)' if cmd else ''}. Change "
+                               f"{lock[0]} first so that it works; the tests can be changed after that.")
+                self.log("guard", f"kept the tests as they are until the program changes ({a.get('path')})")
+                continue
             try:
                 if t == "write":
                     out.append(self.sb.write_file(a["path"], a.get("content", "")))
@@ -624,6 +660,8 @@ class DevAgent:
                     out.append(install(a.get("tool", ""), self.sb.ask, lambda m: self.log("setup", m)))
                 elif t in ("done", "verify"):
                     out.append("checking the whole program now")
+                elif t == "invalid":
+                    out.append(f"{a.get('what')} NOT understood, nothing was changed: {a.get('why')}")
                 else:
                     out.append(f"unknown action {a.get('name') or t}")
             except PermissionError as e:
@@ -778,8 +816,21 @@ class DevAgent:
                     self._last_check_step = -10          # check again at once
         else:
             self.glued_seen = 0
+        prog = self._untouched_program()
+        if prog and self._program_check_fails(report):
+            # first: nothing else matters while the program is still the template's placeholder
+            note = (f"{' and '.join(prog)} {'is' if len(prog) == 1 else 'are'} still exactly the template's placeholder "
+                    f"program: it does nothing the request asks yet, and the checks that fail run it. Rewrite "
+                    f"{' and '.join(prog)} now so the program does what the request asks; change the tests only after that.")
+            self.guidance = f"{note} {self.guidance}".strip()
+        elif self.test_only >= 3 and self._program_check_fails(report) and self._program_files():
+            cmd = self._failing_command(report)
+            note = (f"Your last {self.test_only} replies changed only tests, but the checks that fail run the real program"
+                    f"{' (`' + cmd + '`)' if cmd else ''}: the program is what must change. Fix {self._program_files()[0]} "
+                    f"so that command prints what is expected; change the tests after that.")
+            self.guidance = f"{note} {self.guidance}".strip()
         stale = self._stale_template_tests()
-        if stale and any(c["id"] == "tests" for c in report.failures()):
+        if stale and not prog and any(c["id"] == "tests" for c in report.failures()):
             note = (f"{', '.join(stale)} {'is' if len(stale) == 1 else 'are'} still the template's example test (it tests "
                     f"the template's placeholder behaviour, not your program): rewrite it to test what the request asks, "
                     f"or delete it.")
@@ -829,18 +880,72 @@ class DevAgent:
             fh.write(html)
         return ", ".join(tags) + f" (in {os.path.relpath(page, self.sb.project)})"
 
-    def _stale_template_tests(self) -> List[str]:
-        """The template's example tests that are still exactly as the template wrote them."""
+    def _as_template(self, key: str) -> Tuple[List[str], int]:
+        """The template files (meta[key]: path -> digest) still exactly as the template wrote them, and
+        how many such files the template had."""
+        files = (self.req.get("meta") or {}).get(key) or {}
         out = []
-        for rel, digest in ((self.req.get("meta") or {}).get("template_tests") or {}).items():
-            full = os.path.join(self.sb.project, rel)
+        for rel, digest in files.items():
             try:
-                with open(full, encoding="utf-8") as fh:
+                with open(os.path.join(self.sb.project, rel), encoding="utf-8") as fh:
                     if hashlib.sha1(fh.read().encode("utf-8")).hexdigest() == digest:
                         out.append(rel)
             except OSError:
                 continue
-        return out
+        return sorted(out), len(files)
+
+    def _stale_template_tests(self) -> List[str]:
+        """The template's example tests that are still exactly as the template wrote them."""
+        return self._as_template("template_tests")[0]
+
+    def _untouched_program(self) -> List[str]:
+        """The template's program files while the coder has changed none of them: the program still only
+        does what the template's placeholder does."""
+        same, total = self._as_template("template_code")
+        return same if total and len(same) == total else []
+
+    @staticmethod
+    def _program_check_fails(report: Optional[verify.Report]) -> bool:
+        """A check written from the request (it runs the program) fails -- not only the coder's tests."""
+        return bool(report) and any("JARVIS's check" in (f.get("detail") or "") for f in report.failures())
+
+    def _tests_locked(self, actions: List[dict]) -> List[str]:
+        """Measured with a 3B coder on a command-line converter: for 11 steps it edited only the test file
+        (half of the edits changed nothing) while index.js stayed the template's placeholder, so every
+        check that runs the program kept failing. After two such steps, changes to tests wait until the
+        program has changed -- unless this very reply also writes the program. Returns the program files
+        (empty: not locked)."""
+        if self.test_only < 2 or not self._program_check_fails(self.last_report):
+            return []
+        if any(a["type"] in ("write", "edit") and not _TEST_PATH.search(a.get("path") or "")
+               and os.path.splitext(a.get("path") or "")[1].lower() in verify.SOURCE_EXT for a in actions):
+            return []
+        untouched = self._untouched_program()
+        if untouched:
+            return untouched
+        # the same once the program is written but wrong, after three test-only replies (measured: the Python
+        # converter failed with "str / int"; the coder added tests asserting that TypeError, step after step).
+        # It lifts as soon as the program passes the checks, so it orders the work and never blocks finishing.
+        return self._program_files() if self.test_only >= 3 else []
+
+    def _program_files(self) -> List[str]:
+        """The program's main file: the one its run command starts, else the template's program files."""
+        cfg, _ = verify.load_config(self.sb.project)
+        run = str((cfg or {}).get("run") or "")
+        files = [t.strip("\"'") for t in run.split()
+                 if os.path.splitext(t.strip("\"'"))[1].lower() in verify.SOURCE_EXT
+                 and os.path.isfile(os.path.join(self.sb.project, t.strip("\"'")))]
+        return files[:1] or sorted((self.req.get("meta") or {}).get("template_code") or {})
+
+    @staticmethod
+    def _failing_command(report: Optional[verify.Report]) -> str:
+        """The command a failing check written from the request ran (`node index.js 100 --to f`)."""
+        for f in (report.failures() if report else []):
+            d = f.get("detail") or ""
+            m = re.search(r"`([^`\n]{1,160})`", d) if "JARVIS's check" in d else None
+            if m:
+                return m.group(1)
+        return ""
 
     def _audit(self, report: verify.Report):
         """A JARVIS check that fails the same way 3 times is judged by the examiner: if the CHECK is
@@ -919,10 +1024,20 @@ class DevAgent:
         switch = ALT_TEMPLATES.get(meta.get("template") or "")
         if switch and not any(c.get("previous") for c in self.req.get("checklist") or []):
             meta["template"] = switch
-        self._update(meta=meta)
+        # the coder's own checks go with the rest of its work (measured: its "npm run build" check, the only
+        # check of a criterion, could never pass again after the start-over in Python); the examiner's stay
+        crit = self.req.get("checklist") or []
+        for c in crit:
+            if not c.get("previous"):
+                c["checks"] = [k for k in c.get("checks") or [] if k.get("by") == "jarvis"]
+        self._update(meta=meta, checklist=crit)
         self._scaffold()
+        forget = getattr(self.verifier, "forget_tests", None)
+        if forget:
+            forget()                  # the old tests were JARVIS's to discard, not the coder's to restore
         self.sig_counts.clear()
         self.no_progress = 0
+        self.test_only = 0
         self.temperature = 0.3
         lang = f" -- this time from the {switch} template" if switch and meta.get("template") == switch else ""
         self.guidance = ("JARVIS started this request over from a clean project after a long stall" + lang +
@@ -1037,7 +1152,19 @@ class DevAgent:
 
     def _instruction(self) -> str:
         meta = self.req.get("meta") or {}
+        prog = sorted(meta.get("template_code") or {})
         if meta.get("scaffolded") and self.step == 1 and self.last_report is None:
+            if meta.get("kind") not in verify.WEB_KINDS and prog:
+                # (a command-line project told about "the page and its script" and "its example test" wrote
+                # only tests, for 11 steps -- measured with a 3B coder)
+                names = " and ".join(prog)
+                return (f"The project starts from a template whose program ({names}) is only a placeholder: rewrite "
+                        f"{names} (whole files) so the program does exactly what the request asks, then replace the "
+                        f"template's example test with one for the request, plus the CHECKS for every criterion, then DONE."
+                        if self.mode == "text" else
+                        f"The project starts from a template whose program ({names}) is only a placeholder: write_file "
+                        f"{names} (whole files) so the program does exactly what the request asks, replace the example "
+                        f"test, then set_checks and done.")
             return ("The project starts from a template: rewrite its files so they do exactly what the request asks -- "
                     "replace the template's placeholder content (its title, its example button and text, its example test). Write the page "
                     "(HTML) and its script together, whole files, plus the CHECKS for every criterion, then DONE."
@@ -1052,6 +1179,24 @@ class DevAgent:
         crit = self.req.get("checklist") or []
         if any(not c.get("checks") for c in crit):
             return "Add checks for every criterion that has none, and fix anything that fails."
+        untouched = self._untouched_program()
+        if untouched and self._program_check_fails(self.last_report):
+            files = " and ".join(f"FILE: {p}" for p in untouched)
+            return (f"{' and '.join(untouched)} {'is' if len(untouched) == 1 else 'are'} still the template's placeholder "
+                    f"and the checks that fail run it: reply with {files}, each followed by the whole new file in a code "
+                    f"block (the program must do what the request asks), then DONE."
+                    if self.mode == "text" else
+                    f"{' and '.join(untouched)} {'is' if len(untouched) == 1 else 'are'} still the template's placeholder "
+                    f"and the checks that fail run it: write_file {' and '.join(untouched)} with the whole new program "
+                    f"(it must do what the request asks), then done.")
+        if self.test_only >= 3 and self._program_check_fails(self.last_report) and self._program_files():
+            main, cmd = self._program_files()[0], self._failing_command(self.last_report)
+            run = f"`{cmd}`" if cmd else "the failing command"
+            return (f"Fix {main} now so that {run} prints what is expected (see LAST CHECK): reply with FILE: {main} and "
+                    f"the whole corrected program in a code block, then DONE."
+                    if self.mode == "text" else
+                    f"Fix {main} now so that {run} prints what is expected (see LAST CHECK): write_file {main} with the "
+                    f"whole corrected program, then done.")
         if self.last_report is not None and not self.last_report.ok:
             return "Fix what failed above. Change only what is needed (write whole files or exact edits), then DONE."
         return "Finish the program so that every criterion passes, then DONE."
@@ -1192,6 +1337,28 @@ def _unglue_numbers(project: str) -> List[str]:
 # start-over alternatives (same kind of program, another language; the checks stay valid)
 ALT_TEMPLATES = {"node-cli": "python-cli", "python-cli": "node-cli"}
 
+def _cli_wording(text: str, checks: List[dict]) -> str:
+    """A criterion quoting a command whose words are its check's arguments in another order reads the
+    check's order (measured: the plan wrote "`temperature-converter --to f 100`" for the request's
+    "100 --to f" -- the check ran the request's order -- and the coder built the plan's)."""
+    args = [k["args"] for k in checks if k.get("by") == "jarvis" and k.get("type", "cli") == "cli"
+            and isinstance(k.get("args"), str) and k["args"].strip()]
+    if len(args) != 1:
+        return text
+    want = args[0].split()
+
+    def fix(m):
+        words = m.group(1).split()
+        tail = words[-len(want):] if len(words) >= len(want) else []
+        if not tail or tail == want or sorted(tail) != sorted(want):
+            return m.group(0)
+        return "`" + " ".join(words[:-len(want)] + want) + "`"
+    return re.sub(r"`([^`\n]{1,160})`", fix, text)
+
+
+# a test file: test/x.js, tests/test_x.py, x.test.js, x_test.go, x.spec.ts (not "latest_data.py")
+_TEST_PATH = re.compile(r"(^|[\\/])(tests?|__tests__|spec)[\\/]|(^|[\\/])test_[^\\/]*$|[._-](test|spec)\.[A-Za-z0-9]+$")
+
 
 def _request_labels(criterion: str, request: str) -> str:
     """A label quoted in a criterion that the request never says, but whose characters are a word the
@@ -1291,6 +1458,11 @@ _ASPECTS = [
     re.compile(r"\b(external dependenc\w+|no dependenc\w+|third[- ]party|librar(y|ies))\b", re.I),
     re.compile(r"\baccepts?\b.*\bas input\b", re.I),
     re.compile(r"\b(case[- ]?(in)?sensitiv\w*|upper[- ]?case|lower[- ]?case)\b", re.I),
+    # shipping it ("The program is packaged and ready for distribution" -- measured: its only check was the
+    # coder's "npm run build", in a project with no build step)
+    # (a request that speaks of an installer or an exe keeps them)
+    re.compile(r"\b(packag\w+|distribut\w+|deploy\w*|publish\w*|production[- ]ready|ready for (use|production|release)|"
+               r"installers?|executables?|exe|msi)\b", re.I),
     # how it is built is the developer's choice unless the request names it ("written in Node.js")
     re.compile(r"\b(written in|implemented in|built (with|in|using)|developed (with|in|using)|uses? the [\w.]+ (cli|library|"
                r"framework|runtime))\b", re.I),

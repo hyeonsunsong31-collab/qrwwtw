@@ -255,7 +255,9 @@ def test_a_long_stall_starts_over_in_the_other_language():
     """A command-line request that makes no progress for a long time is started over from the other
     command-line template (Python <-> Node.js); its checks run the program, so they stay valid."""
     plan = dict(CONV_PLAN, template="python-cli")
-    llm = FakeLLM(plan, CONV_CHECKS, ["DONE\n"])
+    # the coder's own check (measured: "npm run build", in a project with no build step) goes with its work
+    own = 'CHECKS: [{"criterion": 1, "type": "run", "command": "python -c \\"import sys; sys.exit(3)\\""}]\nDONE\n'
+    llm = FakeLLM(plan, CONV_CHECKS, [own, "DONE\n"])
     rig = Rig(llm, "Make a command-line temperature converter: 100 --to f prints 212")
     out = {}
     t = threading.Thread(target=lambda: out.update(rig.agent.run()), daemon=True)
@@ -268,6 +270,15 @@ def test_a_long_stall_starts_over_in_the_other_language():
         assert (rig.request.get("meta") or {}).get("template") == "node-cli"
         assert os.path.exists(os.path.join(rig.project, "package.json")) and not os.path.exists(
             os.path.join(rig.project, "main.py")), os.listdir(rig.project)
+        assert all(k.get("by") == "jarvis" for c in rig.request["checklist"] for k in c.get("checks") or []), \
+            rig.request["checklist"]
+        # the Python template's tests/test_main.py is gone because JARVIS started over -- not the coder's
+        # to restore (measured: "test/index.test.js was deleted. Restore the tests" after a start-over)
+        n = len(rig.logged("check"))
+        while time.time() < end and len(rig.logged("check")) <= n:
+            time.sleep(0.5)
+        after = rig.logged("check")[n:]
+        assert after and not any("was deleted" in x for x in after), after
     finally:
         rig.job.stop()
         t.join(30)
@@ -721,6 +732,9 @@ def test_cli_checks_get_their_arguments_and_unrequested_criteria_are_left_out():
     assert not _vague("It shows an error when the email is invalid", "a contact form that shows an error for an invalid email")
     assert _vague("The tool should be case-insensitive for the conversion type.", req)
     assert _vague("The tool should be written in Node.js.", req)
+    assert _vague("The program is packaged and ready for distribution.", req), "measured: only `npm run build` checked it"
+    assert not _vague("The app is packaged into an installer", "build an installer for my app")
+    assert not _vague("The ship moves left when the left arrow is pressed", "make a spaceship game")
     assert not _vague("It is written in Python", "make a python script that renames files"), "the request names it"
     # end to end: the plan keeps only what was asked; the checks run with the request's arguments
     plan = dict(CONV_PLAN, criteria=["`100 --to f` prints 212", "The program is documented with comments."])
@@ -732,6 +746,21 @@ def test_cli_checks_get_their_arguments_and_unrequested_criteria_are_left_out():
         assert [c["text"] for c in crit] == ["`100 --to f` prints 212"], crit
         assert crit[0]["checks"][0]["args"] == "100 --to f"
         assert rig.logged("plan", "left out qualities you did not ask for")
+    finally:
+        rig.close()
+    # measured: the plan quoted "`temperature-converter --to f 100`" for the request's "100 --to f"; the
+    # check ran the request's order and the coder built the plan's. The criterion now reads the check's order.
+    from dev.agent import _cli_wording
+    j = lambda a: [{"type": "cli", "by": "jarvis", "args": a, "expect": ["x"]}]
+    assert _cli_wording("`--to c 32` prints `0`", j("32 --to c")) == "`32 --to c` prints `0`"
+    assert _cli_wording("`calc 3 + 4` gives 7", j("3 + 4")) == "`calc 3 + 4` gives 7"
+    assert _cli_wording("`--to f 100` prints 212", j("100 --to f") + j("0 --to f")) == "`--to f 100` prints 212"
+    plan = dict(CONV_PLAN, criteria=["When the user runs `temperature-converter --to f 100`, it prints `212`."])
+    llm = FakeLLM(plan, [{"criterion": 1, "args": "", "expect": ["212"]}], [CONV_GOOD], review=ALL_MET)
+    rig = Rig(llm, req)
+    try:
+        assert rig.run()["status"] == "done", rig.logs[-6:]
+        assert rig.request["checklist"][0]["text"] == "When the user runs `temperature-converter 100 --to f`, it prints `212`."
     finally:
         rig.close()
 
@@ -800,6 +829,59 @@ def test_boiling(capsys):
         assert res["status"] == "done", (res, rig.logs[-8:])
         assert any("tests/test_main.py is still the template's example test" in st for st in llm.states), \
             [st[-600:] for st in llm.states[1:2]]
+    finally:
+        rig.close()
+
+
+def test_a_coder_that_only_edits_tests_is_steered_to_the_program():
+    """Measured with a 3B coder on the temperature converter (node-cli): for 11 steps it edited only the
+    test file -- half of the edits changed nothing -- while index.js stayed the template's placeholder.
+    Now the first instruction names the program file, JARVIS says the program is untouched, and after two
+    test-only steps changes to tests wait until the program has changed."""
+    from dev.agent import _TEST_PATH
+    assert all(_TEST_PATH.search(p) for p in ("test/index.test.js", "tests/test_main.py", "src/app.spec.ts",
+                                               "pkg/conv_test.go", "__tests__/a.js", "test_conv.py"))
+    assert not any(_TEST_PATH.search(p) for p in ("index.js", "latest_data.py", "contest.py", "main.py", "src/testing.js"))
+    plan = dict(CONV_PLAN, template="python-cli")
+    tests_only = _file("tests/test_main.py", """
+import os, sys
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import main
+
+
+def test_boiling(capsys):
+    assert main.main(["100", "--to", "f"]) == 0
+    assert "212" in capsys.readouterr().out
+""") + "DONE\n"
+    program = _file("main.py", """
+import sys
+
+
+def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    if not argv:
+        print("usage: main.py <celsius> --to f")
+        return 0
+    print(float(argv[0]) * 9 / 5 + 32)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+""") + "DONE\n"
+    llm = FakeLLM(plan, CONV_CHECKS, [tests_only, tests_only, tests_only, program], review=ALL_MET)
+    rig = Rig(llm, "Make a command-line temperature converter: 100 --to f prints 212")
+    try:
+        res = rig.run(limit=300)
+        assert res["status"] == "done", (res, rig.logs[-8:])
+        assert "template whose program (main.py) is only a placeholder" in llm.states[0], llm.states[0][-500:]
+        assert "main.py is still exactly the template's placeholder program" in llm.states[1], llm.states[1][-900:]
+        assert "reply with FILE: main.py" in llm.states[1], llm.states[1][-400:]
+        # steps 1 and 2 changed only the test; the third test-only reply waits for the program
+        assert rig.logged("guard", r"kept the tests as they are until the program changes \(tests/test_main.py\)")
+        assert "tests/test_main.py NOT done: main.py is still the template's placeholder program" in llm.states[3], \
+            llm.states[3][-900:]
+        assert len(llm.states) == 4, len(llm.states)
     finally:
         rig.close()
 
@@ -930,6 +1012,67 @@ DONE
         sb.write_file("README.md", "NOTE: fine in a document\n")
     finally:
         shutil.rmtree(root, ignore_errors=True)
+
+
+def test_a_small_model_starts_command_line_programs_in_python_unless_asked_otherwise():
+    """Measured with a 3B coder: five Node.js attempts at the converter never worked within 20 steps; its
+    first Python attempt printed the right answers (argparse takes arguments in any order)."""
+    plan = dict(CONV_PLAN, template="node-cli")
+    for request, model, want in (("Make a command-line temperature converter: 100 --to f prints 212", "qwen2.5-coder:3b", "python-cli"),
+                                 ("Make a Node.js command-line converter: 100 --to f prints 212", "qwen2.5-coder:3b", "node-cli"),
+                                 ("Make a command-line temperature converter: 100 --to f prints 212", "qwen2.5-coder:14b", "node-cli")):
+        rig = Rig(FakeLLM(plan, CONV_CHECKS, ["DONE\n"]), request, model=model)
+        try:
+            rig.agent._plan()
+            assert rig.request["meta"]["template"] == want, (request, model, rig.request["meta"])
+        finally:
+            rig.close()
+
+
+def test_a_wrong_program_comes_before_more_tests():
+    """Measured with a 3B coder (the Python converter after the start-over): the program failed with
+    "str / int" and, step after step, the coder only added tests -- some asserting that very TypeError.
+    After three test-only replies JARVIS names the failing command and the program file, and further test
+    changes wait until the program changes (they lift once it passes, so they never block finishing)."""
+    tests_only = _file("tests/test_conv.py", "def test_arithmetic():\n    assert 1 + 1 == 2\n") + "DONE\n"
+    llm = FakeLLM(CONV_PLAN, CONV_CHECKS, [CONV_WRONG, tests_only, tests_only, tests_only, tests_only, CONV_GOOD],
+                  review=ALL_MET)
+    rig = Rig(llm, "Make a command-line temperature converter: 100 --to f prints 212")
+    try:
+        res = rig.run(limit=300)
+        assert res["status"] == "done", (res, rig.logs[-8:])
+        assert len(llm.states) == 6, len(llm.states)
+        # replies 2-4 changed only tests; before reply 5 JARVIS says what must change, and reply 5 waits
+        assert "Your last 3 replies changed only tests, but the checks that fail run the real program " \
+               "(`python conv.py 100 --to f`)" in llm.states[4], llm.states[4][-900:]
+        assert "Fix conv.py now so that `python conv.py 100 --to f` prints what is expected" in llm.states[4]
+        assert rig.logged("guard", r"\(tests/test_conv.py\)")
+        assert "tests/test_conv.py NOT done: your last 3 replies changed only tests" in llm.states[5], llm.states[5][-900:]
+        assert not any("NOT done" in st for st in llm.states[:5]), "nothing is held back before that"
+    finally:
+        rig.close()
+
+
+def test_edits_with_markers_out_of_order_land_and_unusable_ones_are_reported():
+    """Measured with a 3B model on the converter: "<<<<<<< SEARCH / old / >>>>>>> REPLACE / ======= / new /
+    >>>>>>> SEARCH", step after step -- the edits silently did nothing and the model was never told."""
+    for closing in (">>>>>>> REPLACE", ">>>>>>> SEARCH"):
+        reply = ("EDIT: index.js\n<<<<<<< SEARCH\n  const [number, toOption] = args.slice(1);\n>>>>>>> REPLACE\n=======\n"
+                 f"  const [number, , unit] = args;\n{closing}\nDONE\n")
+        acts = protocol.parse_text(reply)
+        assert acts == [{"type": "edit", "path": "index.js", "search": "  const [number, toOption] = args.slice(1);",
+                         "replace": "  const [number, , unit] = args;"}, {"type": "done", "summary": ""}], acts
+    for unusable in ("EDIT: index.js\n<<<<<<< SEARCH\nconst x = 1;\n>>>>>>> REPLACE\nDONE\n",
+                     "EDIT: index.js\nI changed the parsing.\nDONE\n"):
+        acts = protocol.parse_text(unusable)
+        assert [a["type"] for a in acts] == ["invalid", "done"] and acts[0]["what"] == "EDIT index.js", acts
+    llm = FakeLLM(CONV_PLAN, CONV_CHECKS, ["DONE\n"])
+    rig = Rig(llm, "Make a command-line temperature converter: 100 --to f prints 212")
+    try:
+        said = rig.agent._execute(protocol.parse_text("EDIT: conv.py\n<<<<<<< SEARCH\nx = 1\n>>>>>>> REPLACE\n"))
+        assert said and said[0].startswith("EDIT conv.py NOT understood, nothing was changed: write <<<<<<< SEARCH"), said
+    finally:
+        rig.close()
 
 
 def test_small_model_edits_land_or_say_why_not():

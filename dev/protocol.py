@@ -199,6 +199,7 @@ def parse_text(reply: str) -> List[dict]:
                 pending_path = _clean_path(rest) or None
             elif kind == "EDIT":
                 path = _clean_path(rest)
+                before = len(actions)
                 j = i + 1
                 while j < len(lines) and not lines[j].lstrip().startswith("<<<<<<<"):
                     if _DIRECTIVE.match(lines[j]) and not lines[j].lstrip().startswith(("```", "<<<")):
@@ -221,12 +222,36 @@ def parse_text(reply: str) -> List[dict]:
                         else:
                             replace.append(lines[k])
                         k += 1
+                    if mode == "s" and closed and search:
+                        # the markers out of order -- "<<<<<<< SEARCH / old / >>>>>>> REPLACE / ======= / new /
+                        # >>>>>>> SEARCH" (measured: a 3B model, several steps in a row) -- the intent is clear
+                        m = k + 1
+                        while m < len(lines) and not lines[m].strip():
+                            m += 1
+                        if m < len(lines) and lines[m].strip().startswith("======="):
+                            rep, n, closed = [], m + 1, False
+                            while n < len(lines):
+                                s = lines[n].strip()
+                                if s.startswith(">>>>>>>"):
+                                    closed = True
+                                    break
+                                if s.startswith(("<<<<<<<", "=======")) or (
+                                        not doc and (_STRICT.match(lines[n]) or _CLOSE.match(lines[n]))):
+                                    break
+                                rep.append(lines[n])
+                                n += 1
+                            mode, replace, k = "r", rep, n
                     if mode == "r" and search:
                         actions.append({"type": "edit", "path": path, "search": "\n".join(search),
                                         "replace": "\n".join(replace)})
                     j = k + 1 if closed else k
                     while j < len(lines) and lines[j].strip() in ("", "```"):
                         j += 1
+                if len(actions) == before:
+                    # said nothing usable: say so, instead of the edit silently not happening
+                    actions.append({"type": "invalid", "what": f"EDIT {path}",
+                                    "why": "write <<<<<<< SEARCH, the exact old lines, =======, the new lines, then "
+                                           ">>>>>>> REPLACE -- in that order -- or write the whole file with FILE"})
                 i = j
                 continue
             elif kind == "RUN":

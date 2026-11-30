@@ -283,6 +283,23 @@ def test_the_verifier_checks_real_little_programs():
         assert "the page's buttons show: '+', 'Reset'" in crit2["detail"], "it says which labels the page has"
         runs = next(c for c in rep.checks if c["id"] == "runs")
         assert "(at app.js:3)" in runs["detail"], runs
+        # measured: app.js kept the template's #action while the page had other buttons -- name the ones no
+        # script uses (the coder had added a <div id="action"> after the script instead)
+        open(os.path.join(proj, "index.html"), "w").write(COUNTER.replace('id="p"', 'id="add"'))
+        rep = Verifier(sb, os.path.join(ws, "state")).run(crit)
+        ids = next(c for c in rep.checks if c["id"] == "element-ids")
+        assert "app.js uses #p" in ids["detail"] and "index.html has #add '+', which no script uses" in ids["detail"], ids
+        assert "before its <script> tag" in ids["detail"], ids
+        # an element the script looks up that comes only after the script: it runs first and finds null
+        open(os.path.join(proj, "index.html"), "w").write(
+            COUNTER.replace('<p id="n">0</p>', "").replace("</body>", '<p id="n">0</p></body>'))
+        rep = Verifier(sb, os.path.join(ws, "state")).run(crit)
+        order = next((c for c in rep.checks if c["id"] == "element-order"), None)
+        assert order and not order["ok"] and 'index.html has #n only after <script src="app.js">' in order["detail"], rep.text()
+        open(os.path.join(proj, "app.js"), "w").write("document.addEventListener('DOMContentLoaded', () => {\n" + COUNTER_JS + "\n});")
+        rep = Verifier(sb, os.path.join(ws, "state")).run(crit)
+        assert not any(c["id"] == "element-order" for c in rep.checks), "a script that waits for the page is fine"
+        assert rep.ok, rep.text()
         # a number is looked for in the page's content, not in its buttons: "+5" is not the count 5
         open(os.path.join(proj, "index.html"), "w").write(COUNTER.replace('<button id="m">-</button>', '<button id="m">+5</button>'))
         open(os.path.join(proj, "app.js"), "w").write(COUNTER_JS.replace("n--; out.textContent = n;", "out.textContent += 5;"))
@@ -318,6 +335,19 @@ def test_the_verifier_checks_real_little_programs():
         rep = Verifier(sb, state).run(crit)
         integ = [c for c in rep.checks if c["id"] == "test-integrity"]
         assert integ and not integ[0]["ok"] and "no longer checks anything" in integ[0]["detail"], rep.text()
+        # a failed command-line check numbers the arguments the program received (a 3B coder read the
+        # number from the second one, thinking the first was the script's name)
+        open(os.path.join(proj, "main.py"), "w").write("import sys\nprint(sys.argv[2])\n")
+        open(os.path.join(proj, "tests", "test_main.py"), "w").write("def test_nothing_yet():\n    assert 1\n")
+        crit = [{"id": 1, "text": "100 --to f prints 212", "checks": [{"type": "cli", "args": "100 --to f", "expect": ["212"]}]}]
+        rep = Verifier(sb, os.path.join(ws, "state4")).run(crit)
+        bad = next(c for c in rep.checks if c.get("criterion") == 1)
+        assert not bad["ok"] and "`python main.py 100 --to f`" in bad["detail"], bad
+        assert "the program received 3 arguments (sys.argv[1:]): [0] '100', [1] '--to', [2] 'f'" in bad["detail"], bad
+        open(os.path.join(proj, "main.py"), "w").write("import sys\nif len(sys.argv) != 3:\n    sys.exit('usage: main.py <number> --to')\n")
+        rep = Verifier(sb, os.path.join(ws, "state5")).run(crit)
+        bad = next(c for c in rep.checks if c.get("criterion") == 1)
+        assert "exited with 1 (expected 0) -- the program received 3 arguments (sys.argv[1:]): [0] '100'" in bad["detail"], bad
         # placeholders are not a finished product
         open(os.path.join(proj, "main.py"), "w").write("def run():\n    raise NotImplementedError\nprint('x')\n")
         rep = Verifier(sb, os.path.join(ws, "state3")).run([])
