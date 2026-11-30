@@ -433,7 +433,7 @@ class DevAgent:
                 continue
             clicked = [str(st.get("click") or st.get("dblclick") or "") for k in (c.get("checks") or [])
                        for st in (k.get("steps") or []) if isinstance(st, dict)]
-            for lab in _symbols(c["text"]):
+            for lab in dict.fromkeys(_symbols(c["text"])):
                 if lab.lower() not in request.lower() or any(f'"{_q(lab)}"' in sel or f"'{lab}'" in sel for sel in clicked):
                     continue                        # not the request's label, or a check already clicks it
                 start = self.examiner._value_after(request, None, None, memo)
@@ -1094,7 +1094,16 @@ def _request_labels(criterion: str, request: str) -> str:
             return m.group(0)
         same = [w for w in words if w and w != lab and sorted(w) == sorted(lab)]
         return m.group(1) + same[0] + m.group(3) if len(same) == 1 else m.group(0)
-    return re.sub(r"""(['"“‘])([^'"“”‘’]{1,30})(['"”’])""", fix, criterion or "")
+    text = re.sub(r"""(['"“‘])([^'"“”‘’]{1,30})(['"”’])""", fix, criterion or "")
+
+    # "a +5 button labeled '+'": the button's name is the request's word, the label a piece of it
+    def named(m):
+        name, lab = m.group(1), m.group(3)
+        if lab != name and lab in name and name in words:
+            return m.group(0).replace(f"{m.group(2)}{lab}{m.group(4)}", f"{m.group(2)}{name}{m.group(4)}")
+        return m.group(0)
+    return re.sub(r"""([^\s'"]+)\s+button\s+(?:labell?ed|marked|showing|with the (?:label|text))\s+(['"“‘])([^'"“”‘’]{1,30})(['"”’])""",
+                  named, text, flags=re.IGNORECASE)
 
 
 def _check_labels(check: dict, request: str) -> dict:

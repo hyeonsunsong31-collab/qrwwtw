@@ -483,6 +483,9 @@ def test_a_named_button_that_does_something_gets_clicked_by_a_check():
         assert res["status"] == "done", (res, rig.logs[-8:])
         c = rig.request["checklist"][0]
         assert "labeled '+5'" in c["text"], c["text"]
+        from dev.agent import _request_labels
+        assert _request_labels("a +5 button labeled '+' that adds 5", "Add a +5 button") == "a +5 button labeled '+5' that adds 5"
+        assert _request_labels("a + button labeled '+' adds one", "a + button") == "a + button labeled '+' adds one"
         assert rig.logged("examiner", "added a check that clicks '\\+5' \\(expects 5\\)"), rig.logs
         assert rig.request["iterations"] == 2 and any("'05'" in st or "05" in st for st in llm.states[1:]), \
             "the glued-on 5 failed first"
