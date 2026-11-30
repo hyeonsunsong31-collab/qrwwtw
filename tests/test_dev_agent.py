@@ -516,6 +516,30 @@ def test_a_named_button_that_does_something_gets_clicked_by_a_check():
         rig.close()
 
 
+def test_jarvis_fixes_a_number_glued_on_as_text_when_the_coder_does_not():
+    """Measured: told precisely ("'05' looks like a number glued on as TEXT ... Number(el.textContent) + 5"),
+    a 3B coder added "+10" buttons instead. After the same slip twice, JARVIS fixes it itself."""
+    plan = {"title": "Counter", "kind": "web", "template": "none", "plan": [],
+            "criteria": ["There is a '+5' button that, when clicked, adds five to the number"]}
+    checks = [{"criterion": 1, "steps": [{"action": "click", "target": 'button:has-text("+5")'},
+                                         {"action": "expect_text", "target": "body", "value": "5"}]}]
+    five = '<button id="minus" type="button">-</button><button id="five" type="button">+5</button>'
+    glued = (COUNTER_REPLY.replace('<button id="minus" type="button">-</button>', five)
+             .replace("v.textContent = n; });\n```", "v.textContent = n; });\n"
+                      "document.getElementById('five').addEventListener('click', () => { v.textContent += 5; });\n```"))
+    llm = FakeLLM(plan, checks, [glued, glued, "DONE\n"], review=ALL_MET)
+    rig = Rig(llm, "Add a +5 button that adds five to the number")
+    try:
+        res = rig.run()
+        assert res["status"] == "done", (res, rig.logs[-8:])
+        assert rig.logged("quickfix", "app.js: 1 place now add"), rig.logs[-10:]
+        js = open(os.path.join(rig.project, "app.js")).read()
+        assert "v.textContent = Number(v.textContent) + 5;" in js, js
+        assert any("JARVIS fixed a number that was glued on as text" in st for st in llm.states), "the coder is told"
+    finally:
+        rig.close()
+
+
 def test_an_audit_replaces_a_check_that_tests_the_wrong_thing():
     wrong = [{"criterion": 1, "steps": [{"action": "expect_visible", "target": "#counter-display"}]},     # invented id
              {"criterion": 2, "steps": [{"action": "click", "target": 'button:has-text("+")'},

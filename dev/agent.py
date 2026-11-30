@@ -144,6 +144,7 @@ class DevAgent:
         self.fail_streak: Dict[int, Tuple[str, int]] = {}     # criterion -> (how its JARVIS check fails, times)
         self.check_history: Dict[int, List[dict]] = {}        # criterion -> every JARVIS check it has had
         self.resets = 0
+        self.glued_seen = 0
 
     # ------------------------------------------------------------ helpers
     @staticmethod
@@ -748,6 +749,18 @@ class DevAgent:
             self.guidance = ("Start the failing feature over with the simplest design that can possibly work, and "
                              "check your CHECKS: selectors and expected texts must match what the program really shows.")
             self.temperature = 0.3 if self.temperature > 0.5 else 0.7
+        if sum("glued on as TEXT" in (f.get("detail") or "") for f in report.failures()):
+            self.glued_seen += 1
+            if self.glued_seen >= 2:
+                fixed = _unglue_numbers(self.sb.project)
+                if fixed:
+                    self.glued_seen = 0
+                    self.log("quickfix", "JARVIS fixed numbers glued on as text: " + "; ".join(fixed))
+                    self.guidance = ("JARVIS fixed a number that was glued on as text (" + fixed[0] + "). Check the rest "
+                                     "of the program does arithmetic on numbers, not on text.")
+                    self._last_check_step = -10          # check again at once
+        else:
+            self.glued_seen = 0
         stale = self._stale_template_tests()
         if stale and any(c["id"] == "tests" for c in report.failures()):
             note = (f"{', '.join(stale)} {'is' if len(stale) == 1 else 'are'} still the template's example test (it tests "
@@ -1090,6 +1103,37 @@ class DevAgent:
 
 
 # ------------------------------------------------------------------ helpers
+_GLUED = re.compile(r"""(?P<lhs>(?<![\w$.])[\w$]+(?:\.[\w$]+|\[[^\]\n]{1,40}\])*\.(?:textContent|innerText|innerHTML|value))\s*\+=\s*"""
+                    r"""(?P<rhs>-?\d+(?:\.\d+)?|(?:Number|parseInt|parseFloat)\([^()\n]{0,60}\))\s*;""")
+_GLUED2 = re.compile(r"""(?P<lhs>(?<![\w$.])[\w$]+(?:\.[\w$]+)*\.(?:textContent|innerText|innerHTML|value))\s*=\s*(?P=lhs)\s*\+\s*"""
+                     r"""(?P<rhs>-?\d+(?:\.\d+)?|(?:Number|parseInt|parseFloat)\([^()\n]{0,60}\))\s*;""")
+
+
+def _unglue_numbers(project: str) -> List[str]:
+    """JARVIS's own quick fix for one well-understood slip a small model keeps making even when told:
+    `el.textContent += 5` glues "5" onto the text ("0" -> "05"). Rewritten as Number(el.textContent) + 5.
+    Only additions of a number (a literal or Number()/parseInt()/parseFloat()) to an element's text are
+    touched; "-=" already works on numbers in JavaScript, and adding text to text is left alone."""
+    done = []
+    for f in verify.source_files(project, {".js", ".mjs", ".html", ".htm", ".jsx", ".ts", ".tsx"}, limit=200):
+        if re.search(r"(^|[\\/])(node_modules|dist|build|vendor)[\\/]|\.min\.js$", f):
+            continue
+        try:
+            with open(f, encoding="utf-8") as fh:
+                text = fh.read()
+        except (OSError, UnicodeDecodeError):
+            continue
+        new = _GLUED.sub(lambda m: f"{m.group('lhs')} = Number({m.group('lhs')}) + {m.group('rhs')};", text)
+        new = _GLUED2.sub(lambda m: f"{m.group('lhs')} = Number({m.group('lhs')}) + {m.group('rhs')};", new)
+        if new != text:
+            rel = os.path.relpath(f, project).replace("\\", "/")
+            n = len(_GLUED.findall(text)) + len(_GLUED2.findall(text))
+            with open(f, "w", encoding="utf-8", newline="") as fh:
+                fh.write(new)
+            done.append(f"{rel}: {n} place{'s' if n != 1 else ''} now add numbers (Number(...) + ...)")
+    return done
+
+
 # start-over alternatives (same kind of program, another language; the checks stay valid)
 ALT_TEMPLATES = {"node-cli": "python-cli", "python-cli": "node-cli"}
 
