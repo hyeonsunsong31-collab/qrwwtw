@@ -145,6 +145,7 @@ class DevAgent:
         self.check_history: Dict[int, List[dict]] = {}        # criterion -> every JARVIS check it has had
         self.resets = 0
         self.glued_seen = 0
+        self.lost_ids: list = [[], 0]
 
     # ------------------------------------------------------------ helpers
     @staticmethod
@@ -749,6 +750,19 @@ class DevAgent:
             self.guidance = ("Start the failing feature over with the simplest design that can possibly work, and "
                              "check your CHECKS: selectors and expected texts must match what the program really shows.")
             self.temperature = 0.3 if self.temperature > 0.5 else 0.7
+        ids_fail = next((f for f in report.failures() if f["id"] == "element-ids"), None)
+        lost = re.findall(r"#([A-Za-z][\w-]*)", (ids_fail or {}).get("detail", "").split(" -- ")[0])
+        if lost and lost == self.lost_ids[0]:
+            self.lost_ids[1] += 1
+        else:
+            self.lost_ids = [lost, 1 if lost else 0]
+        if lost and self.lost_ids[1] >= 3:
+            added = self._add_missing_elements(lost)
+            if added:
+                self.lost_ids = [[], 0]
+                self.log("quickfix", "JARVIS added the elements the script uses to the page: " + added)
+                self.guidance = (f"JARVIS added {added} to the page because the script uses them. Check their labels "
+                                 f"match the request, and make the script work with them.")
         if sum("glued on as TEXT" in (f.get("detail") or "") for f in report.failures()):
             self.glued_seen += 1
             if self.glued_seen >= 2:
@@ -775,6 +789,39 @@ class DevAgent:
         if self.no_progress and self.no_progress % 24 == 0 and self.resets < 3:
             self._reset_to_base()
         self._audit(report)
+
+    def _add_missing_elements(self, ids: List[str]) -> str:
+        """The script uses elements the page does not have, and the coder keeps editing only the script
+        (measured with a 3B model, several steps in a row): JARVIS adds them to the page itself. A label
+        the request names that the page lacks is given to the element when there is exactly one of each."""
+        pages = [f for f in verify.source_files(self.sb.project, {".html", ".htm"}, limit=20)]
+        page = next((f for f in pages if f.endswith("index.html")), pages[0] if pages else None)
+        if not page:
+            return ""
+        try:
+            with open(page, encoding="utf-8") as fh:
+                html = fh.read()
+        except OSError:
+            return ""
+        shown = set(re.findall(r">\s*([^<>]{1,30}?)\s*</(?:button|a)>", html))
+        wanted = [lab for c in self.req.get("checklist") or [] if not c.get("previous")
+                  for lab in _symbols(c.get("text", "")) if lab not in shown]
+        wanted = list(dict.fromkeys(w for w in wanted if w.lower() in self._request_text().lower()))
+        tags = []
+        for i in ids[:6]:
+            label = wanted[0] if len(ids) == 1 and len(wanted) == 1 else i
+            tags.append(f'<button id="{i}" type="button">{label}</button>')
+        block = "\n    ".join(tags)
+        for anchor in ("</main>", "<script", "</body>"):
+            at = html.find(anchor)
+            if at >= 0:
+                html = html[:at] + block + "\n  " + html[at:]
+                break
+        else:
+            return ""
+        with open(page, "w", encoding="utf-8", newline="") as fh:
+            fh.write(html)
+        return ", ".join(tags) + f" (in {os.path.relpath(page, self.sb.project)})"
 
     def _stale_template_tests(self) -> List[str]:
         """The template's example tests that are still exactly as the template wrote them."""

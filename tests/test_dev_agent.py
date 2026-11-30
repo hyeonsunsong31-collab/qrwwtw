@@ -540,6 +540,27 @@ def test_jarvis_fixes_a_number_glued_on_as_text_when_the_coder_does_not():
         rig.close()
 
 
+def test_jarvis_adds_the_elements_the_script_uses_when_the_coder_does_not():
+    """Measured: a 3B coder kept adding `document.getElementById('add5')` listeners to app.js and never
+    the button to index.html, step after step. After the same missing element three times, JARVIS adds
+    it -- with the label the request names."""
+    plan = {"title": "Counter", "kind": "web", "template": "none", "plan": [],
+            "criteria": ["There is a '+5' button that, when clicked, adds five to the number"]}
+    checks = [{"criterion": 1, "steps": [{"action": "click", "target": 'button:has-text("+5")'},
+                                         {"action": "expect_text", "target": "body", "value": "5"}]}]
+    script_only = COUNTER_REPLY.replace("v.textContent = n; });\n```", "v.textContent = n; });\n"
+                                        "document.getElementById('five').addEventListener('click', () => { n += 5; v.textContent = n; });\n```")
+    llm = FakeLLM(plan, checks, [script_only, "DONE\n"], review=ALL_MET)
+    rig = Rig(llm, "Add a +5 button that adds five to the number")
+    try:
+        res = rig.run()
+        assert res["status"] == "done", (res, rig.logs[-8:])
+        assert rig.logged("quickfix", '<button id="five" type="button">\\+5</button>'), rig.logs[-10:]
+        assert '<button id="five" type="button">+5</button>' in open(os.path.join(rig.project, "index.html")).read()
+    finally:
+        rig.close()
+
+
 def test_an_audit_replaces_a_check_that_tests_the_wrong_thing():
     wrong = [{"criterion": 1, "steps": [{"action": "expect_visible", "target": "#counter-display"}]},     # invented id
              {"criterion": 2, "steps": [{"action": "click", "target": 'button:has-text("+")'},
