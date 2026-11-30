@@ -1154,7 +1154,8 @@ class Verifier:
             where = s.get("in")
             got = page.locator(str(where)).first.inner_text(timeout=4000) if where else _page_text(page, want)
             if not shows(got, want):
-                return False, f"expected text {want!r}, the {'element' if where else 'page'} shows {got.strip()[:300]!r}", last
+                return False, (f"expected text {want!r}, the {'element' if where else 'page'} shows {got.strip()[:300]!r}"
+                               f"{_glued_hint(got, want)}"), last
         elif "expect_not_text" in s:
             want = str(s["expect_not_text"])
             got = _page_text(page, want)
@@ -1218,6 +1219,29 @@ _CONTENT_JS = """() => {
   const text = document.body ? document.body.innerText : '';
   els.forEach((e, i) => { e.style.display = was[i]; });
   return text; }"""
+
+
+def _glued_hint(shown: str, want: str) -> str:
+    """The classic JavaScript slip: a number added to text is glued on ("0" + 5 -> "05"). When the page
+    shows exactly that, say so -- a small model reads "expected 5, shows 05" and changes nothing."""
+    w = str(want).strip()
+    if not _NUM_WANT.fullmatch(w):
+        return ""
+    target = _num(w)
+    for m in _NUM_TOKEN.finditer(shown or ""):
+        tok = (m.group(1) or "") + m.group(2)
+        digits = tok.lstrip("+-\u2212")
+        if "." in digits or len(digits) < 2:
+            continue
+        glued = _lead_zero(tok)
+        for i in range(1, len(digits)):
+            a, b = digits[:i], digits[i:]
+            if target is not None and abs(float(a) + float(b) - target) < 1e-9:
+                glued = True
+        if glued:
+            return (f" -- {tok!r} looks like a number glued on as TEXT (in JavaScript \"0\" + 5 gives \"05\"): turn the "
+                    f"text into a number before adding, e.g. Number(el.textContent) + 5, or keep the count in a variable")
+    return ""
 
 
 def _page_text(page, want: str) -> str:

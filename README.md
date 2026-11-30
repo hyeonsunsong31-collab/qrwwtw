@@ -162,9 +162,10 @@ boot/      자동시작 등록 · 자가복구 슈퍼바이저(jarvis_service.py
            화면 표시부 런타임 설치(overlay_runtime.py) · 공용 도구(common.py)
 scripts/   setup_windows.ps1(설치) · healthcheck.py · mic_check.py(TEST_MICROPHONE) · llm_check.py(TEST_LANGUAGE_ENGINE) ·
            mock_run.py · set_config.py
+dev/       개발 워크스페이스(v1.5.0): 워크스페이스·스케줄러·코딩 루프·검사관·검증기·파일/변환·링크·템플릿 11종
 tests/     단위 · 음성 엔진 · 실서버 E2E · 시작 체인(test_boot) · 자기 코어(test_self_model) · 응답 속도(test_speed) ·
-           두뇌 시작(test_startup) 테스트
-docs/      ARCHITECTURE · REQUIREMENTS_MAP · SECURITY · WAKE_WORD · DRIVE · SELF_MODEL · TROUBLESHOOTING
+           두뇌 시작(test_startup) · 동작(test_actions) · 개발자(test_dev_core/files/agent/service) 테스트
+docs/      ARCHITECTURE · REQUIREMENTS_MAP · SECURITY · WAKE_WORD · DRIVE · SELF_MODEL · TROUBLESHOOTING · DEV_WORKSPACES
 INSTALL_JARVIS.bat · START_JARVIS.bat · STOP_JARVIS.bat · START_JARVIS_SAFE_GRAPHICS.bat · UNINSTALL_JARVIS.bat ·
 TEST_MICROPHONE.bat · TEST_LANGUAGE_ENGINE.bat
 ```
@@ -191,6 +192,11 @@ python tests/test_self_model.py        # 자기 코어: 고정 지침·학습·�
 python tests/test_boot.py              # 시작 체인: 콘솔 없는 실행, 슈퍼바이저 재시작·크래시 루프·종료, 런타임 검증, 런처 진단
 python tests/test_speed.py             # 응답 속도: 메시 예산·동일성, 모델 유지·예열, 캐시 친화 프롬프트, 음성 파이프라인
 python tests/test_startup.py           # 두뇌 시작: 포트 충돌 시 자동 이동, 시작 단계, 막히지 않는 /status, 슈퍼바이저 준비 판정
+python tests/test_actions.py           # 명령이 실제로 실행됨: 일상 표현, 도구 호출, 말로 묻는 허락, 3D 닫기, 타이머
+python tests/test_dev_core.py          # 개발자: 워크스페이스·요청 쌓기·기록/되돌리기·스케줄러·터미널 범위·검증기(실제 브라우저)
+python tests/test_dev_files.py         # 개발자: 형식 판별·PE·PyInstaller·GBA·IPS/BPS·타일·압축·변환·도구 설치 후 재시도
+python tests/test_dev_agent.py         # 개발자: 대본 모델로 코딩 루프 전체(검사관·투표·감사·검토·정체 대응·쌓인 요청·파서)
+python tests/test_dev_service.py       # 개발자: 실제 서버 안에서 HUD 메시지·요청→제품·링크·되돌리기·변환·말
 python scripts/mock_run.py             # Ollama·오디오 없이 명령 버스 전체 경로
 python boot/launcher.py --status       # 지금 무엇이 떠 있는지
 ```

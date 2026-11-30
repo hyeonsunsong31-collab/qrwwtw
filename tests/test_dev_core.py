@@ -291,7 +291,7 @@ def test_the_verifier_checks_real_little_programs():
                  {"id": 2, "text": "a Reset button", "checks": [{"type": "web", "by": "jarvis", "steps": [{"expect_text": "Reset"}]}]}]
         rep = Verifier(sb, os.path.join(ws, "state")).run(crit5)
         c1, c2 = (next(c for c in rep.checks if c.get("criterion") == i) for i in (1, 2))
-        assert not c1["ok"] and "05" in c1["detail"], c1
+        assert not c1["ok"] and "05" in c1["detail"] and "glued on as TEXT" in c1["detail"], c1
         assert c2["ok"], "words are still found on buttons"
         # a script that does not parse: the file and line are named (with Node.js on the PC)
         open(os.path.join(proj, "index.html"), "w").write(COUNTER)
