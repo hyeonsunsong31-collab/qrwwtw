@@ -274,6 +274,37 @@ def test_a_long_stall_starts_over_in_the_other_language():
         rig.close()
 
 
+def test_a_stall_that_only_wobbles_still_starts_over():
+    """Measured: 47 steps wobbling between 5 and 7 of 12 checks never counted as "no progress" long
+    enough to start over. Now 12 steps without a new best (and 20 since the last start) is enough."""
+    from dev.verify import Report
+    llm = FakeLLM(CONV_PLAN, CONV_CHECKS, [CONV_GOOD])
+    rig = Rig(llm, "Make a command-line temperature converter: 100 --to f prints 212")
+    try:
+        agent, starts = rig.agent, []
+
+        def start_over():                    # the counters the real start-over resets
+            starts.append(agent.step)
+            agent.reset_step = agent.best_step = agent.step
+            agent.best_pass, agent.no_progress = -1, 0
+            agent.sig_counts.clear()
+        agent._reset_to_base = start_over
+        agent._audit = lambda report: None
+
+        def report(passing):
+            r = Report()
+            for i in range(12):
+                r.add(f"c{i}", f"check {i}", i < passing, "" if i < passing else f"failure number {i}")
+            return r
+        for step in range(1, 50):
+            agent.step = step
+            agent._after_failure(report(7 if step % 2 else 5))
+        assert starts and starts[0] <= 21, starts
+        assert len(starts) >= 2 and starts[1] - starts[0] >= 20, "and not again before another 20 steps"
+    finally:
+        rig.close()
+
+
 def test_the_review_objects_only_with_a_failing_proof():
     """Everything passes, then the examiner's review doubts criterion 1 and proves it with a check
     that fails (negative numbers): the work goes on. A doubt whose proof passes is a false alarm."""

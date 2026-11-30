@@ -93,6 +93,7 @@ SYSTEM = """You are JARVIS's developer. You build and change complete, working s
 
 Rules:
 - Write real, complete, runnable code. No placeholders, no TODO, no pseudo-code, never "rest of the code unchanged": every file you write is the whole file.
+- Add only what the request asks for: no extra buttons, options or features it did not mention.
 - Keep it simple and self-contained. Use the language and libraries that fit the request; install packages inside the project (pip installs into its .venv, npm install without -g).
 - A web page must work from the project folder by itself: no CDN links unless the user asked for them.
 - jarvis.json tells JARVIS how to build, test and run the project: {"kind": "web|game-web|cli|gui|game-desktop|api|library|file|gba|other", "build": [commands], "test": [commands], "run": "<command, or static for a plain web page>", "web_root": "<folder with index.html>", "product": "<the deliverable>"}.
@@ -144,6 +145,8 @@ class DevAgent:
         self.fail_streak: Dict[int, Tuple[str, int]] = {}     # criterion -> (how its JARVIS check fails, times)
         self.check_history: Dict[int, List[dict]] = {}        # criterion -> every JARVIS check it has had
         self.resets = 0
+        self.reset_step = 0
+        self.best_step = 0
         self.glued_seen = 0
         self.lost_ids: list = [[], 0]
 
@@ -729,7 +732,7 @@ class DevAgent:
         n = self.sig_counts[sig] = self.sig_counts.get(sig, 0) + 1
         passed = sum(1 for c in report.checks if c["ok"])
         if passed > self.best_pass:
-            self.best_pass, self.no_progress = passed, 0
+            self.best_pass, self.no_progress, self.best_step = passed, 0, self.step
         else:
             self.no_progress += 1
         first = (report.failures()[0]["detail"].splitlines() or [""])[0][:200] if report.failures() else ""
@@ -786,7 +789,10 @@ class DevAgent:
             if self._model_size() < 7:
                 self.guidance = ("No progress for a long while. Rewrite the files that fail from scratch -- complete "
                                  "files, the simplest version that can work -- instead of patching them again.")
-        if self.no_progress and self.no_progress % 24 == 0 and self.resets < 3:
+        # start over after a long stall -- also when the count of passing checks only wobbles (measured:
+        # 47 steps between 5 and 7 of 12 never reached 24 checks "without progress")
+        stalled = self.step - self.best_step >= 12 and self.step - self.reset_step >= 20
+        if self.resets < 3 and ((self.no_progress and self.no_progress % 24 == 0) or stalled):
             self._reset_to_base()
         self._audit(report)
 
@@ -904,6 +910,8 @@ class DevAgent:
             self.log("error", f"could not start over: {e}")
             return
         self.resets += 1
+        self.reset_step = self.best_step = self.step
+        self.best_pass = -1
         meta = dict(self.req.get("meta") or {})
         meta["scaffolded"] = False
         # a different language is a different approach: a command-line project that stalled in one
