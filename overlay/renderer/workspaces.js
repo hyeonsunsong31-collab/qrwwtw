@@ -8,7 +8,7 @@ import { t } from "./i18n.js";
 
 let panel, listEl, detailEl, statusEl, makeInteractive, onProduct;
 let state = { workspaces: [], selected: null, busy: null };
-let detail = null, staged = [], lastProgress = {}, detailTimer = null, pendingDelete = null;
+let detail = null, staged = [], lastProgress = {}, detailTimer = null, pendingDelete = null, lastBusyAt = 0;
 
 const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
 const base = (p) => String(p || "").split(/[\\/]/).pop();
@@ -33,7 +33,19 @@ export function initWorkspaces(opts = {}) {
     if (e.key === "Enter") { bus.send({ type: "ws_create", name: newName.value.trim() }); newName.classList.add("hidden"); }
     if (e.key === "Escape") newName.classList.add("hidden");
   });
-  bus.on("ws_state", (m) => { state = m; renderList(); requestDetail(); });
+  bus.on("ws_state", (m) => {
+    state = m;
+    if (state.busy && state.busy.workspace === state.selected) lastBusyAt = Date.now();
+    renderList(); requestDetail();
+  });
+  // a message missed while a job runs (or as it finishes) must not leave the panel stale: while the
+  // selected workspace is busy, and for a little while after, the detail is fetched again every 5 s
+  setInterval(() => {
+    if (!panel || panel.classList.contains("hidden") || !state.selected) return;
+    const busy = state.busy && state.busy.workspace === state.selected;
+    if (busy) lastBusyAt = Date.now();
+    if (busy || Date.now() - lastBusyAt < 15000) requestDetail(true);
+  }, 5000);
   bus.on("ws_detail", (m) => { detail = m.detail; if (m.links && detail) detail.links = m.links; renderDetail(); });
   bus.on("ws_created", (m) => { bus.send({ type: "ws_select", id: m.workspace.id }); });
   bus.on("ws_queued", (m) => { say(t("ws_queued").replace("{name}", m.workspace.name)); staged = []; renderDetail(); });
